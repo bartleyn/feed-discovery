@@ -50,10 +50,6 @@ services:
       FEED_LIKES_INTERVAL_HOURS: ${FEED_LIKES_INTERVAL_HOURS:-0}
     ports:
       - "8391:8391"
-    volumes:
-      - .:/app
-      - ../jetstream-activity.db:/data/jetstream-activity.db:ro
-    command: uvicorn api.main:app --host 0.0.0.0 --port 8391 --reload
 
 volumes:
   pgdata:
