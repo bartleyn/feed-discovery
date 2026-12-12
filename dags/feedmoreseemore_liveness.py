@@ -10,8 +10,9 @@ Deploy: symlink or copy this file into ~/airflow/dags/ (matches how atproto-heal
 Set FEEDMORESEEMORE_DIR if the repo isn't at the default path below.
 
 Pipeline (linear):
-    sync_registry -> sync_feed_likes -> reprobe_liveness -> probe_logged_in -> append_layout_incremental -> build_health_json
+    sync_registry -> sync_feed_likes -> reprobe_liveness -> probe_post_samples(logged_in) -> append_layout_incremental -> build_health_json
       -> embed_all_feeds -> topics_live -> build_topic_layout -> build_serve_data -> upload_data_r2
+      -> probe_post_samples(anonymous)
 
 The site serves the TOPIC layout, derived from the cluster layout in public/data on every
 run, minus feeds that must not be served (unresponsive, archived, empty, tombstoned, or from
@@ -111,7 +112,7 @@ with DAG(
         # Feeds the logged-out probe cannot judge (login-required, <2 posts, or a 502 "feed
         # unavailable"), probed signed in; build_health_json judges them on this. ~5h for a full
         # round, then only feeds not sampled in the last 3 days.
-        py("scripts.probe_logged_in", cwd=FEED_EXPLORER)
+        py("scripts.probe_post_samples", "--viewer", "logged_in", cwd=FEED_EXPLORER)
 
     @task()
     def append_layout():
@@ -163,5 +164,15 @@ with DAG(
         # itself. A missing token now fails the task: R2 is the only place the site reads.
         py("scripts.upload_data_r2", "--data", SERVE_DIR, cwd=FEED_EXPLORER)
 
+    @task()
+    def probe_anonymous():
+        # Counts, newest-post dates and post authors for every online feed NOT handed to the
+        # logged-in probe, into feed_post_samples (viewer=anonymous), so both halves of the
+        # registry have a per-date author history. reprobe_liveness only asks for 2 posts.
+        # Weekly per feed (~83k on a full round, ~3h at the logged-in rate); last so it never delays the publish
+        # and never hits Skyfeed at the same time as the other probes.
+        py("scripts.probe_post_samples", "--viewer", "anonymous", "--refresh-older-than", "7",
+           cwd=FEED_EXPLORER)
+
     (sync_registry() >> sync_likes() >> reprobe() >> probe_logged_in() >> append_layout() >> build_allowlist()
-     >> embed_new() >> topics() >> topic_layout() >> serve_data() >> publish_r2())
+     >> embed_new() >> topics() >> topic_layout() >> serve_data() >> publish_r2() >> probe_anonymous())
