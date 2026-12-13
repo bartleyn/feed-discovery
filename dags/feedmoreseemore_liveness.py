@@ -26,8 +26,9 @@ periodic re-carve that incremental growth eventually needs lives in a separate, 
 frequent DAG — feedmoreseemore_layout_rebuild.
 """
 import os
+import shutil
 import subprocess
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from airflow.sdk import DAG, task
 
@@ -43,6 +44,10 @@ SERVE_DIR = os.path.join(REPO, "feed-explorer", "public", "data_serve")
 LABELS = os.path.join(REPO, "feed-explorer", "labels")   # paid label files are symlinks into FEEDS_DIR/topic_labels
 FEEDS_DIR = os.environ.get("FEEDS_DIR", "/Volumes/miniext/feeds")
 OLD_META = os.path.join(FEEDS_DIR, "relabel_2026-09-18", "feeds_meta.json")  # text the first paid labels saw
+# Anonymous post samples every 3 days (same as the logged-in probe) until this date, then weekly.
+ANON_EVERY_RUN_UNTIL = date(2027, 2, 12)
+# The anonymous probe refuses to write once the FEEDS_DIR disk is this full, and says so.
+MAX_DISK_USED = 0.90
 
 # The pipeline scripts need numpy/psycopg2/anthropic, which live in the system Python's
 # user site-packages — NOT Airflow's venv. Pin an interpreter that has them (override with
@@ -52,6 +57,16 @@ PYTHON = os.environ.get("FEEDMORESEEMORE_PYTHON", "/Library/Developer/CommandLin
 default_args = {"retries": 1, "retry_delay": timedelta(minutes=10)}
 # 1 slot shared with feedmoreseemore_moderation: one writer of feed_generators / data_topics / data_serve / R2 at a time
 PUBLISH_POOL = "feedmoreseemore_publish"
+
+
+def check_disk() -> None:
+    """Raise (and post a macOS notification) if the FEEDS_DIR disk is too full to keep writing
+    post samples. A missing mount raises too: nothing should be written to an unmounted path."""
+    total, used, _ = shutil.disk_usage(FEEDS_DIR)
+    if used / total >= MAX_DISK_USED:
+        msg = f"{FEEDS_DIR} disk {used / total:.0%} full ({(total - used) / 1e9:.0f} GB free): anonymous post samples stopped"
+        subprocess.run(["osascript", "-e", f'display notification "{msg}" with title "feedmoreseemore"'])
+        raise RuntimeError(msg)
 
 
 def py(module: str, *args: str, cwd: str = FEED_DISCOVERY) -> None:
@@ -169,9 +184,12 @@ with DAG(
         # Counts, newest-post dates and post authors for every online feed NOT handed to the
         # logged-in probe, into feed_post_samples (viewer=anonymous), so both halves of the
         # registry have a per-date author history. reprobe_liveness only asks for 2 posts.
-        # Weekly per feed (~83k on a full round, ~3h at the logged-in rate); last so it never delays the publish
-        # and never hits Skyfeed at the same time as the other probes.
-        py("scripts.probe_post_samples", "--viewer", "anonymous", "--refresh-older-than", "7",
+        # Every run (3 days) until ANON_EVERY_RUN_UNTIL, then weekly per feed (~83k on a full
+        # round, ~3h, ~200 MB of files); last so it never delays the publish and never hits
+        # Skyfeed at the same time as the other probes. check_disk is the miniext alert.
+        check_disk()
+        days = "3" if date.today() < ANON_EVERY_RUN_UNTIL else "7"
+        py("scripts.probe_post_samples", "--viewer", "anonymous", "--refresh-older-than", days,
            cwd=FEED_EXPLORER)
 
     (sync_registry() >> sync_likes() >> reprobe() >> probe_logged_in() >> append_layout() >> build_allowlist()
